@@ -355,10 +355,25 @@ def run_monte_carlo_risk_simulation(
     max_loadings = np.zeros(num_trials, dtype=float)
     overload_counts = np.zeros(num_trials, dtype=int)
     deficits = np.zeros(num_trials, dtype=float)
+    sheds = np.zeros(num_trials, dtype=float)
+    island_counts = np.zeros(num_trials, dtype=int)
+    is_islanded = np.zeros(num_trials, dtype=bool)
     is_blackout = np.zeros(num_trials, dtype=bool)
     num_outages = np.zeros(num_trials, dtype=int)
 
     lodf_mat = compute_lodf_matrix(grid, diag)
+    base_num_islands = len(base_flow.islands)
+    bus_idx = grid.bus_index_map()
+
+    # Precompute which single lines would cause a singular LODF update (islanding cut edges)
+    singular_lines = np.zeros(grid.num_lines, dtype=bool)
+    for e, ln in enumerate(grid.lines):
+        if not ln.online:
+            continue
+        u = bus_idx[ln.from_bus]
+        v = bus_idx[ln.to_bus]
+        if abs(1.0 - (H[e, u] - H[e, v])) < 1e-6:
+            singular_lines[e] = True
 
     for t in range(num_trials):
         # Random Gaussian demand perturbation (clipped >= 0.4x)
@@ -366,38 +381,71 @@ def run_monte_carlo_risk_simulation(
         pert_d = base_d * np.clip(noise, 0.4, 1.8)
         delta_d = pert_d - base_d
 
-        # Injection delta (slack balances demand change)
-        delta_p = -delta_d.copy()
-        delta_p[slack_pos] += float(np.sum(delta_d))
-        f_trial = base_f + H @ delta_p
-
-        # Optional random single-line outage
-        n_out = 0
-        active = online_mask.copy()
+        # Detect random simultaneous line outages across online lines
+        failed = np.array([], dtype=int)
         if line_outage_prob > 0.0 and np.any(online_mask):
             online_indices = np.where(online_mask)[0]
             rand_draws = rng.random(len(online_indices))
             failed = online_indices[rand_draws < line_outage_prob]
-            if len(failed) >= 1:
-                # Apply primary outage via LODF (rank-1 update approximation)
+
+        n_out = int(len(failed))
+        trial_islands = base_num_islands
+        trial_shed = 0.0
+
+        # Case A: Fast PTDF update (0 outages) or non-singular single-line LODF update
+        use_exact_solve = (n_out >= 2) or (n_out == 1 and singular_lines[int(failed[0])])
+
+        if not use_exact_solve:
+            delta_p = -delta_d.copy()
+            delta_p[slack_pos] += float(np.sum(delta_d))
+            f_trial = base_f + H @ delta_p
+            active = online_mask.copy()
+
+            if n_out == 1:
                 e = int(failed[0])
-                n_out = len(failed)
                 active[e] = False
                 f_trial = f_trial + lodf_mat[:, e] * f_trial[e]
                 f_trial[e] = 0.0
 
-        loading = np.zeros(grid.num_lines, dtype=float)
-        loading[active] = np.abs(f_trial[active]) / caps[active] * 100.0
-        mx = float(np.max(loading)) if np.any(active) else 0.0
-        ov = int(np.sum(loading > 100.0))
-        tot_d = float(np.sum(pert_d))
-        deficit = max(0.0, tot_d - online_cap)
+            loading = np.zeros(grid.num_lines, dtype=float)
+            loading[active] = np.abs(f_trial[active]) / caps[active] * 100.0
+            mx = float(np.max(loading)) if np.any(active) else 0.0
+            ov = int(np.sum(loading > 100.0))
+            tot_d = float(np.sum(pert_d))
+            deficit = max(0.0, tot_d - online_cap)
+            trial_shed = deficit
+        else:
+            # Case B: Multiple simultaneous line failures OR island-splitting single failure
+            # Use exact island-aware DC power flow for true multi-outage & islanding fidelity
+            failed_ids = {grid.lines[int(e)].id for e in failed}
+            pert_demand_map = {b.id: float(pert_d[bus_idx[b.id]]) for b in grid.buses}
+            trial_grid = grid.copy_with_state(
+                tripped_lines=failed_ids,
+                bus_demand_override=pert_demand_map,
+            )
+            trial_flow = solve_dc_power_flow(trial_grid)
+            mx = float(trial_flow.max_loading_pct)
+            ov = len(trial_flow.overloaded_line_ids)
+            tot_d = float(np.sum(pert_d))
+            deficit = max(0.0, tot_d - trial_flow.total_online_capacity_mw)
+            trial_shed = float(trial_flow.total_shed_mw)
+            trial_islands = len(trial_flow.islands)
 
+        island_split = trial_islands > base_num_islands
         max_loadings[t] = mx
         overload_counts[t] = ov
         deficits[t] = deficit
+        sheds[t] = trial_shed
+        island_counts[t] = trial_islands
+        is_islanded[t] = island_split
         num_outages[t] = n_out
-        is_blackout[t] = (deficit > 1.0) or (ov >= 2) or (mx >= 120.0)
+        is_blackout[t] = (
+            (deficit > 1.0)
+            or (trial_shed > 1.0)
+            or island_split
+            or (ov >= 2)
+            or (mx >= 120.0)
+        )
 
     df = pd.DataFrame(
         {
@@ -405,7 +453,9 @@ def run_monte_carlo_risk_simulation(
             "Max Loading (%)": np.round(max_loadings, 2),
             "Overloaded Lines": overload_counts,
             "Supply Deficit (MW)": np.round(deficits, 2),
+            "Unserved Shed (MW)": np.round(sheds, 2),
             "Random Outages": num_outages,
+            "Islands": island_counts,
             "Severe / Blackout Event": is_blackout,
         }
     )
@@ -413,9 +463,11 @@ def run_monte_carlo_risk_simulation(
     summary = {
         "blackout_probability_pct": round(float(np.mean(is_blackout) * 100.0), 1),
         "overload_probability_pct": round(float(np.mean(overload_counts > 0) * 100.0), 1),
+        "islanding_probability_pct": round(float(np.mean(is_islanded) * 100.0), 1),
         "mean_max_loading_pct": round(float(np.mean(max_loadings)), 1),
         "p95_max_loading_pct": round(float(np.percentile(max_loadings, 95)), 1),
         "worst_loading_pct": round(float(np.max(max_loadings)), 1),
         "avg_deficit_mw": round(float(np.mean(deficits)), 2),
+        "avg_shed_mw": round(float(np.mean(sheds)), 2),
     }
     return df, summary

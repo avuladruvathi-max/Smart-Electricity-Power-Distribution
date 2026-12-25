@@ -4,7 +4,7 @@ import pandas as pd
 import streamlit as st
 
 from src.optimizer import optimize_power_distribution
-from src.ui import render_hero
+from src.ui import get_current_opf_context_key, render_hero
 from src.visualizations import create_grid_topology_figure, create_opf_comparison_charts
 
 grid = st.session_state["_active_grid"]
@@ -62,6 +62,7 @@ opt = optimize_power_distribution(
 if apply_clicked and opt.success:
     st.session_state["dispatch_override"] = opt.optimal_dispatch
     st.session_state["shed_override"] = opt.optimal_shed_by_bus
+    st.session_state["_opf_context_key"] = get_current_opf_context_key()
     st.rerun()
 
 if opt.success:
@@ -118,20 +119,31 @@ with t1:
             grid,
             opt.before_flow,
             title=f"BEFORE Optimization (Max: {opt.before_max_loading_pct:.1f}%)",
-            height=410,
+            height=440,
             show_line_labels=True,
+            show_flow_arrows=True,
+            only_alert_labels=(grid.num_buses >= 14),
         ),
         width="stretch",
     )
 with t2:
-    after_grid = grid.copy_with_state(generator_dispatch_override=opt.optimal_dispatch)
+    served_override = {
+        b.id: float(max(0.0, b.base_demand_mw - opt.optimal_shed_by_bus.get(b.id, 0.0)))
+        for b in grid.buses
+    }
+    after_grid = grid.copy_with_state(
+        generator_dispatch_override=opt.optimal_dispatch,
+        bus_demand_override=served_override,
+    )
     st.plotly_chart(
         create_grid_topology_figure(
             after_grid,
             opt.after_flow,
             title=f"AFTER Smart OPF (Max: {opt.after_max_loading_pct:.1f}%)",
-            height=410,
+            height=440,
             show_line_labels=True,
+            show_flow_arrows=True,
+            only_alert_labels=(grid.num_buses >= 14),
         ),
         width="stretch",
     )
@@ -141,8 +153,8 @@ tb1, tb2 = st.tabs(["Generator Redispatch Table", "Priority Load Protection Tabl
 with tb1:
     rows = []
     for g in grid.generators:
-        before_mw = g.base_dispatch_mw if g.online else 0.0
-        after_mw = opt.optimal_dispatch.get(g.id, 0.0)
+        before_mw = float(opt.before_flow.generator_dispatch_mw.get(g.id, 0.0)) if g.online else 0.0
+        after_mw = float(opt.after_flow.generator_dispatch_mw.get(g.id, opt.optimal_dispatch.get(g.id, 0.0))) if g.online else 0.0
         rows.append(
             {
                 "Unit": f"{g.id} — {g.name}",
@@ -155,7 +167,8 @@ with tb1:
                 "Change (MW)": round(after_mw - before_mw, 2),
             }
         )
-    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    disp_df = pd.DataFrame(rows)
+    st.dataframe(disp_df, width="stretch", hide_index=True)
 
 with tb2:
     bus_idx = grid.bus_index_map()
@@ -175,4 +188,25 @@ with tb2:
                 "Protection Status": "100% Protected" if shed < 0.5 else "Partial Shed",
             }
         )
-    st.dataframe(pd.DataFrame(srows), width="stretch", hide_index=True)
+    shed_df = pd.DataFrame(srows)
+    st.dataframe(shed_df, width="stretch", hide_index=True)
+
+st.divider()
+st.markdown("#### 📥 Export OPF Distribution Reports (CSV)")
+de1, de2 = st.columns(2)
+with de1:
+    st.download_button(
+        "Download OPF Generator Redispatch CSV",
+        data=disp_df.to_csv(index=False).encode("utf-8"),
+        file_name=f"opf_dispatch_{grid.num_buses}bus.csv",
+        mime="text/csv",
+        width="stretch",
+    )
+with de2:
+    st.download_button(
+        "Download Priority Load Protection CSV",
+        data=shed_df.to_csv(index=False).encode("utf-8"),
+        file_name=f"opf_load_protection_{grid.num_buses}bus.csv",
+        mime="text/csv",
+        width="stretch",
+    )

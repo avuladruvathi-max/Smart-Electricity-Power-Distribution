@@ -88,28 +88,40 @@ def _balance_island_generation_and_load(
     gen_by_id: Dict[str, float],
     bus_demand: np.ndarray,
     bus_idx: Dict[int, int],
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    pre_shed_mw: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int, Dict[str, float]]:
     """
     Ensure nodal balance sum(g_i - d_i) = 0 inside an electrical island.
-    - Sheds lowest-priority loads first if demand exceeds online max generation.
+    - Respects optional pre_shed_mw (e.g., from an applied OPF solution).
+    - Sheds lowest-priority loads first if remaining demand exceeds online max generation.
     - Dispatches slack/headroom generators when feasible.
-    Returns (generation_mw, served_demand_mw, shed_demand_mw, slack_bus_id_used).
+    Returns (generation_mw, served_demand_mw, shed_demand_mw, slack_bus_id_used, actual_gen_dispatch).
     """
     island_set = set(island_bus_ids)
     island_indices = [bus_idx[bid] for bid in island_bus_ids]
     island_gens = [g for g in grid.generators if g.online and g.bus_id in island_set]
+    offline_island_gens = [g for g in grid.generators if not g.online and g.bus_id in island_set]
 
     g_bus = np.zeros(grid.num_buses, dtype=float)
     d_served = np.zeros(grid.num_buses, dtype=float)
     d_shed = np.zeros(grid.num_buses, dtype=float)
+    actual_dispatch: Dict[str, float] = {g.id: 0.0 for g in offline_island_gens}
 
-    total_demand = float(np.sum(bus_demand[island_indices]))
+    # Start by applying any explicit OPF shed override inside this island
+    effective_demand = bus_demand.copy()
+    if pre_shed_mw is not None:
+        for i in island_indices:
+            cut = float(np.clip(pre_shed_mw[i], 0.0, effective_demand[i]))
+            d_shed[i] += cut
+            effective_demand[i] -= cut
+
+    total_demand = float(np.sum(effective_demand[island_indices]))
 
     # Dead island: no online generation
     if not island_gens:
         for i in island_indices:
-            d_shed[i] = bus_demand[i]
-        return g_bus, d_served, d_shed, island_bus_ids[0]
+            d_shed[i] += effective_demand[i]
+        return g_bus, d_served, d_shed, island_bus_ids[0], actual_dispatch
 
     total_max_cap = float(sum(g.max_mw for g in island_gens))
     total_min_cap = float(sum(g.min_mw for g in island_gens))
@@ -126,9 +138,9 @@ def _balance_island_generation_and_load(
     # Step 1: Handle demand exceeding total available generation (priority load shedding)
     if total_demand > total_max_cap:
         deficit = total_demand - total_max_cap
-        # Start with all demand served, shed lowest-priority buses first
+        # Start with all remaining effective demand served, shed lowest-priority buses first
         for i in island_indices:
-            d_served[i] = bus_demand[i]
+            d_served[i] = effective_demand[i]
 
         sorted_buses = sorted(
             [b for b in grid.buses if b.id in island_set],
@@ -145,17 +157,21 @@ def _balance_island_generation_and_load(
 
         for g in island_gens:
             g_bus[bus_idx[g.bus_id]] += g.max_mw
-        return g_bus, d_served, d_shed, slack_bus
+            actual_dispatch[g.id] = float(g.max_mw)
+        return g_bus, d_served, d_shed, slack_bus, actual_dispatch
 
-    # Step 2: Normal island — serve all demand and balance generators
+    # Step 2: Normal island — serve all remaining effective demand and balance generators
     for i in island_indices:
-        d_served[i] = bus_demand[i]
+        d_served[i] = effective_demand[i]
 
-    current_dispatch = {g.id: float(gen_by_id.get(g.id, g.base_dispatch_mw)) for g in island_gens}
+    current_dispatch = {
+        g.id: float(np.clip(gen_by_id.get(g.id, g.base_dispatch_mw), 0.0, g.max_mw))
+        for g in island_gens
+    }
     total_current = sum(current_dispatch.values())
     mismatch = total_demand - total_current  # >0 means need more gen, <0 means reduce gen
 
-    # First absorb mismatch with slack bus generator(s), then distribute proportionally to headroom
+    # First absorb mismatch with slack bus generator(s), then distribute by merit/cost
     ordered_gens = sorted(
         island_gens,
         key=lambda g: (0 if g.bus_id == slack_bus else 1, g.cost_per_mwh if mismatch > 0 else -g.cost_per_mwh),
@@ -179,8 +195,8 @@ def _balance_island_generation_and_load(
             sub = min(reducible, excess)
             current_dispatch[g.id] -= sub
             excess -= sub
-        # If total demand < total min_mw, allow scaling down below min_mw to keep balance
-        if excess > 1e-9 and total_demand < total_min_cap:
+        # If total demand < total min_mw (or pre-shed lowered load), allow scaling down below min_mw to keep balance
+        if excess > 1e-9:
             for g in ordered_gens:
                 if excess <= 1e-9:
                     break
@@ -191,8 +207,9 @@ def _balance_island_generation_and_load(
 
     for g in island_gens:
         g_bus[bus_idx[g.bus_id]] += current_dispatch[g.id]
+        actual_dispatch[g.id] = float(current_dispatch[g.id])
 
-    return g_bus, d_served, d_shed, slack_bus
+    return g_bus, d_served, d_shed, slack_bus, actual_dispatch
 
 
 def solve_dc_power_flow(
@@ -200,6 +217,7 @@ def solve_dc_power_flow(
     generator_dispatch: Optional[Dict[str, float]] = None,
     bus_demand_override: Optional[Dict[int, float]] = None,
     preferred_solver: str = "auto",
+    bus_shed_override: Optional[Dict[int, float]] = None,
 ) -> PowerFlowResult:
     """
     Solve the Linear Algebra DC Power Flow system:
@@ -222,6 +240,12 @@ def solve_dc_power_flow(
         ],
         dtype=float,
     )
+    pre_shed_mw = None
+    if bus_shed_override is not None:
+        pre_shed_mw = np.array(
+            [float(max(0.0, bus_shed_override.get(b.id, 0.0))) for b in grid.buses],
+            dtype=float,
+        )
     gen_by_id = generator_dispatch or {g.id: g.base_dispatch_mw for g in grid.generators}
 
     islands = find_connected_islands(grid)
@@ -230,16 +254,18 @@ def solve_dc_power_flow(
     d_served = np.zeros(n, dtype=float)
     d_shed = np.zeros(n, dtype=float)
     theta_rad = np.zeros(n, dtype=float)
+    actual_gen_dispatch: Dict[str, float] = {g.id: 0.0 for g in grid.generators}
     solver_used = "Cholesky"
     slack_bus_used = grid.slack_bus_id
 
     for island_idx, comp in enumerate(islands):
-        g_isl, ds_isl, dsh_isl, comp_slack = _balance_island_generation_and_load(
-            grid, comp, gen_by_id, raw_demand, bus_idx
+        g_isl, ds_isl, dsh_isl, comp_slack, isl_dispatch = _balance_island_generation_and_load(
+            grid, comp, gen_by_id, raw_demand, bus_idx, pre_shed_mw=pre_shed_mw
         )
         g_total += g_isl
         d_served += ds_isl
         d_shed += dsh_isl
+        actual_gen_dispatch.update(isl_dispatch)
         if grid.slack_bus_id in comp or island_idx == 0:
             slack_bus_used = comp_slack
 
@@ -352,6 +378,7 @@ def solve_dc_power_flow(
         overloaded_line_ids=overloaded_ids,
         warning_line_ids=warning_ids,
         critical_line_ids=critical_ids,
+        generator_dispatch_mw=actual_gen_dispatch,
     )
 
 

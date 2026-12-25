@@ -194,6 +194,7 @@ class PowerFlowResult:
     overloaded_line_ids: List[str] = field(default_factory=list)
     warning_line_ids: List[str] = field(default_factory=list)
     critical_line_ids: List[str] = field(default_factory=list)
+    generator_dispatch_mw: Dict[str, float] = field(default_factory=dict)  # Actual post-balance MW per unit
 
 
 @dataclass

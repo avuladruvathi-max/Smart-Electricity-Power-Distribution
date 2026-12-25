@@ -3,8 +3,8 @@
 import pandas as pd
 import streamlit as st
 
-from src.analytics import build_line_status_table, compute_24h_forecast
-from src.ui import render_hero
+from src.analytics import build_line_status_table
+from src.ui import cached_24h_forecast, render_architecture_pipeline, render_hero
 from src.visualizations import (
     create_24h_forecast_figure,
     create_generation_mix_bar,
@@ -23,6 +23,9 @@ render_hero(
     f"DC Solver: {flow.solver_method} (‖Bθ − p‖₂ = {flow.residual_norm:.2e})",
     risk,
 )
+
+with st.expander("🧭 System Architecture & Working Pipeline (How It Works)", expanded=True):
+    render_architecture_pipeline()
 
 # Top KPI row
 k1, k2, k3, k4, k5, k6 = st.columns(6)
@@ -45,9 +48,15 @@ elif diag.num_islands > 1:
     )
 
 # Interactive network topology + controls
-col_t1, col_t2 = st.columns([4, 1])
+col_t1, col_t2 = st.columns([3.6, 1.4])
 with col_t2:
-    show_labels = st.toggle("Show MW/% labels", value=True)
+    label_mode = st.selectbox(
+        "Line Labels",
+        ["All Lines", "At-Risk Only", "Hidden"],
+        index=1 if grid.num_buses >= 14 else 0,
+        help="Automatically defaults to 'At-Risk Only' on the denser 14-Bus Metro Ring for cleaner projection.",
+    )
+    show_arrows = st.toggle("Show flow arrows", value=True)
     color_by_fiedler = st.toggle("Fiedler cut view (v₂)", value=False, help="Color buses by the sign of the 2nd eigenvector of Laplacian B to reveal the weakest graph cut.")
 with col_t1:
     st.caption(grid.description)
@@ -57,8 +66,10 @@ fig_topo = create_grid_topology_figure(
     flow,
     title=f"Live Network Topology — {grid.name} ({st.session_state['hour_of_day']:02d}:00)",
     fiedler_vector=diag.fiedler_vector if color_by_fiedler else None,
-    height=500,
-    show_line_labels=show_labels,
+    height=535 if grid.num_buses >= 14 else 510,
+    show_line_labels=(label_mode != "Hidden"),
+    show_flow_arrows=show_arrows,
+    only_alert_labels=(label_mode == "At-Risk Only"),
 )
 st.plotly_chart(fig_topo, width="stretch")
 
@@ -69,10 +80,13 @@ with c1:
 with c2:
     st.plotly_chart(create_generation_mix_bar(grid, flow), width="stretch")
 
-# 24-hour demand & risk curve (use unscaled base grid with active outages to avoid double-scaling)
-base_grid_for_24h = st.session_state.get("_base_grid_with_outages", grid)
-df_24h = compute_24h_forecast(
-    base_grid_for_24h,
+# 24-hour demand & risk curve (cached, using unscaled base topology with active outages)
+dispatch_items = tuple(sorted((st.session_state.get("dispatch_override") or {}).items()))
+df_24h = cached_24h_forecast(
+    preset_name=st.session_state["grid_preset"],
+    tripped_generators=tuple(sorted(st.session_state["tripped_generators"])),
+    tripped_lines=tuple(sorted(st.session_state["tripped_lines"])),
+    dispatch_items=dispatch_items,
     extra_multiplier=float(st.session_state["demand_multiplier"]),
 )
 st.plotly_chart(
@@ -104,10 +118,10 @@ with t_bus:
     st.dataframe(pd.DataFrame(bus_rows), width="stretch", hide_index=True)
 
 with t_gen:
-    bus_idx = grid.bus_index_map()
     gen_rows = []
     for g in grid.generators:
-        # Show actual balanced bus generation when online
+        actual_mw = float(flow.generator_dispatch_mw.get(g.id, 0.0)) if g.online else 0.0
+        sched_mw = float(g.base_dispatch_mw) if g.online else 0.0
         gen_rows.append(
             {
                 "Unit ID": g.id,
@@ -117,12 +131,47 @@ with t_gen:
                 "Status": "Online" if g.online else "TRIPPED",
                 "Min (MW)": g.min_mw,
                 "Max (MW)": g.max_mw,
-                "Scheduled (MW)": round(g.base_dispatch_mw, 1) if g.online else 0.0,
+                "Scheduled (MW)": round(sched_mw, 2),
+                "Actual Balanced (MW)": round(actual_mw, 2),
+                "Slack Adj. (MW)": round(actual_mw - sched_mw, 2),
                 "Cost ($/MWh)": g.cost_per_mwh,
             }
         )
-    st.dataframe(pd.DataFrame(gen_rows), width="stretch", hide_index=True)
+    gen_df = pd.DataFrame(gen_rows)
+    st.dataframe(gen_df, width="stretch", hide_index=True)
+    st.caption(
+        f"**Power Balance Check:** Sum of Actual Balanced Generation = **{gen_df['Actual Balanced (MW)'].sum():.2f} MW** "
+        f"| Total Served Load = **{flow.total_served_mw:.2f} MW**"
+    )
 
 with t_line:
     df_lines = build_line_status_table(grid, flow)
     st.dataframe(df_lines, width="stretch", hide_index=True)
+
+st.divider()
+st.markdown("#### 📥 Export Live Grid Status Reports (CSV)")
+exp1, exp2, exp3 = st.columns(3)
+with exp1:
+    st.download_button(
+        "Download Bus Telemetry CSV",
+        data=pd.DataFrame(bus_rows).to_csv(index=False).encode("utf-8"),
+        file_name=f"grid_buses_{grid.num_buses}bus_h{st.session_state['hour_of_day']:02d}.csv",
+        mime="text/csv",
+        width="stretch",
+    )
+with exp2:
+    st.download_button(
+        "Download Power Stations CSV",
+        data=gen_df.to_csv(index=False).encode("utf-8"),
+        file_name=f"grid_generators_{grid.num_buses}bus_h{st.session_state['hour_of_day']:02d}.csv",
+        mime="text/csv",
+        width="stretch",
+    )
+with exp3:
+    st.download_button(
+        "Download Transmission Lines CSV",
+        data=df_lines.to_csv(index=False).encode("utf-8"),
+        file_name=f"grid_lines_{grid.num_buses}bus_h{st.session_state['hour_of_day']:02d}.csv",
+        mime="text/csv",
+        width="stretch",
+    )

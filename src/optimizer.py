@@ -122,9 +122,11 @@ def optimize_power_distribution(
         method="highs",
     )
 
-    # Calculate before cost (active dispatch at each generator bus)
+    # Calculate before cost from ACTUAL balanced generation (apples-to-apples with after_cost)
     before_cost = sum(
-        g.base_dispatch_mw * g.cost_per_mwh for g in grid.generators if g.online
+        before_flow.generator_dispatch_mw.get(g.id, 0.0) * g.cost_per_mwh
+        for g in grid.generators
+        if g.online
     )
 
     if not res.success:
@@ -187,7 +189,9 @@ def optimize_power_distribution(
     )
 
     after_cost = sum(
-        opt_dispatch[g.id] * g.cost_per_mwh for g in grid.generators if g.online
+        after_flow_raw.generator_dispatch_mw.get(g.id, opt_dispatch[g.id]) * g.cost_per_mwh
+        for g in grid.generators
+        if g.online
     )
     total_crit = sum(1 for b in grid.buses if b.is_critical)
     crit_protected = sum(

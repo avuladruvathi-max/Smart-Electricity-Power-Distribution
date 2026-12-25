@@ -25,7 +25,7 @@ def simulate_cascading_failure(
       2. Balance each island (priority load shedding if island capacity < demand).
       3. Solve DC power flow B * theta = p.
       4. Trip transmission lines whose loading exceeds overload_trip_threshold_pct.
-      5. Repeat until no new lines trip (Stabilized) or served power collapses (< 20% served -> Blackout).
+      5. Repeat until no new lines trip (Stabilized) or served power collapses (< 25% served -> Blackout).
     """
     offline_gens: Set[str] = set(initial_tripped_generators or set())
     offline_lines: Set[str] = set(initial_tripped_lines or set())

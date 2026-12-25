@@ -13,4 +13,4 @@ if not exist ".venv\Scripts\streamlit.exe" (
 )
 
 echo [2/2] Launching Streamlit dashboard...
-".venv\Scripts\streamlit.exe" run app.py
+".venv\Scripts\python.exe" -m streamlit run app.py

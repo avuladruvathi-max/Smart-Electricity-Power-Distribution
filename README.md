@@ -63,12 +63,12 @@ smart-grid-la/
 Using `uv` (recommended):
 
 ```powershell
-cd C:\Users\avula\.gemini\antigravity\scratch\smart-grid-la
-.\.venv\Scripts\streamlit.exe run app.py
+cd C:\Users\avula\OneDrive\Documents\Desktop\smart-grid-la
+.\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
 To run the automated math & engineering tests:
 
 ```powershell
-.\.venv\Scripts\pytest.exe -v
+.\.venv\Scripts\python.exe -m pytest -v
 ```

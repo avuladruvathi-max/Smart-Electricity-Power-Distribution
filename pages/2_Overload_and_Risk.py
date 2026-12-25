@@ -6,9 +6,8 @@ import streamlit as st
 from src.analytics import (
     build_line_status_table,
     compute_lodf_matrix,
-    run_monte_carlo_risk_simulation,
 )
-from src.ui import render_hero
+from src.ui import cached_monte_carlo, render_hero
 from src.visualizations import (
     create_matrix_heatmap,
     create_monte_carlo_histogram,
@@ -101,8 +100,16 @@ cont_rows = [
     for c in contingencies
 ]
 col_ct1, col_ct2 = st.columns([1.3, 1.1])
+cont_df = pd.DataFrame(cont_rows)
 with col_ct1:
-    st.dataframe(pd.DataFrame(cont_rows), width="stretch", hide_index=True, height=400)
+    st.dataframe(cont_df, width="stretch", hide_index=True, height=400)
+    st.download_button(
+        "📥 Download N-1 Contingency Report (CSV)",
+        data=cont_df.to_csv(index=False).encode("utf-8"),
+        file_name=f"n_minus_1_contingency_{grid.num_buses}bus.csv",
+        mime="text/csv",
+        width="stretch",
+    )
 with col_ct2:
     lodf_mat = compute_lodf_matrix(grid, diag)
     l_ids = [ln.id for ln in grid.lines]
@@ -117,6 +124,14 @@ with col_ct2:
             height=400,
             show_text=len(l_ids) <= 10,
         ),
+        width="stretch",
+    )
+    lodf_df = pd.DataFrame(lodf_mat, index=l_ids, columns=l_ids)
+    st.download_button(
+        "📥 Download LODF Matrix (CSV)",
+        data=lodf_df.to_csv().encode("utf-8"),
+        file_name=f"lodf_matrix_{grid.num_buses}bus.csv",
+        mime="text/csv",
         width="stretch",
     )
 
@@ -134,19 +149,47 @@ with mc_c3:
 with mc_c4:
     seed = st.number_input("Random Seed", min_value=0, max_value=9999, value=42, step=1)
 
-mc_df, mc_summary = run_monte_carlo_risk_simulation(
-    grid,
+dispatch_items = tuple(sorted((st.session_state.get("dispatch_override") or {}).items()))
+shed_items = tuple(sorted((st.session_state.get("shed_override") or {}).items()))
+mc_df, mc_summary = cached_monte_carlo(
+    preset_name=st.session_state["grid_preset"],
+    hour_of_day=int(st.session_state["hour_of_day"]),
+    demand_multiplier=float(st.session_state["demand_multiplier"]),
+    tripped_generators=tuple(sorted(st.session_state["tripped_generators"])),
+    tripped_lines=tuple(sorted(st.session_state["tripped_lines"])),
+    dispatch_items=dispatch_items,
+    shed_items=shed_items,
     num_trials=n_trials,
     load_volatility_pct=load_vol,
     line_outage_prob=outage_prob,
     seed=int(seed),
 )
 
-s1, s2, s3, s4, s5 = st.columns(5)
+s1, s2, s3, s4, s5, s6 = st.columns(6)
 s1.metric("Blackout Prob.", f"{mc_summary['blackout_probability_pct']:.1f}%")
 s2.metric("Overload Prob.", f"{mc_summary['overload_probability_pct']:.1f}%")
-s3.metric("Mean Peak Loading", f"{mc_summary['mean_max_loading_pct']:.1f}%")
-s4.metric("95th Pct Loading", f"{mc_summary['p95_max_loading_pct']:.1f}%")
-s5.metric("Worst Case Loading", f"{mc_summary['worst_loading_pct']:.1f}%")
+s3.metric("Islanding Prob.", f"{mc_summary['islanding_probability_pct']:.1f}%")
+s4.metric("Mean Peak Loading", f"{mc_summary['mean_max_loading_pct']:.1f}%")
+s5.metric("95th Pct Loading", f"{mc_summary['p95_max_loading_pct']:.1f}%")
+s6.metric("Worst Case Loading", f"{mc_summary['worst_loading_pct']:.1f}%")
 
 st.plotly_chart(create_monte_carlo_histogram(mc_df, mc_summary), width="stretch")
+
+st.download_button(
+    "📥 Download Monte Carlo Trials (CSV)",
+    data=mc_df.to_csv(index=False).encode("utf-8"),
+    file_name=f"monte_carlo_{grid.num_buses}bus_{n_trials}trials.csv",
+    mime="text/csv",
+)
+
+with st.expander("📘 Risk Index Formula & Real-World Utility Applications"):
+    st.markdown(
+        r"""
+        $$\text{Risk} = 0.30 R_{\text{load}} + 0.20 R_{\text{reserve}} + 0.12 R_{\text{spectral}} + 0.18 R_{N-1} + 0.10 R_{\text{island}} + 0.10 R_{\text{shed}}$$
+        - **Line Loading ($R_{\text{load}}$):** Tracks thermal stress on conductors; overloaded lines sag and trip relays.
+        - **Reserve Margin ($R_{\text{reserve}}$):** Measures spinning backup capacity during sudden heatwaves or plant trips.
+        - **Spectral Stability ($R_{\text{spectral}}$):** Uses Fiedler eigenvalue $\lambda_2$ and condition number $\kappa(B_{\text{red}})$ to detect fragile network bottlenecks.
+        - **N-1 Fragility ($R_{N-1}$):** Standard utility reliability criterion — can the grid survive *any* single line failure?
+        - **Real-world use:** Regional dispatch centers (e.g., ERCOT, PJM, POSOCO/Grid-India) run these exact security screenings every 5–15 minutes to prevent wide-area blackouts.
+        """
+    )

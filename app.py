@@ -22,10 +22,6 @@ st.set_page_config(
 inject_css()
 init_session_state()
 
-# Initialize active grid before accessing session state
-if "_active_grid" not in st.session_state:
-    st.session_state["_active_grid"] = None
-
 # Render global sidebar
 active_grid = render_global_sidebar()
 

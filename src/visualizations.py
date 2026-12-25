@@ -46,16 +46,27 @@ def create_grid_topology_figure(
     title: str = "Live Power Grid Topology & Flow Map",
     fiedler_vector: Optional[np.ndarray] = None,
     highlight_lines: Optional[Set[str]] = None,
-    height: int = 500,
+    height: int = 520,
     show_line_labels: bool = True,
+    show_flow_arrows: bool = True,
+    only_alert_labels: bool = False,
 ) -> go.Figure:
-    """Interactive schematic network map with live MW flow labels, thermal colors, and bus roles."""
+    """Interactive schematic network map with directional flow arrows, MW/% labels, thermal colors, and bus legend."""
     fig = go.Figure()
     bus_idx = grid.bus_index_map()
     highlight_lines = highlight_lines or set()
 
-    # Draw transmission lines
+    # Scale label/arrow offsets relative to canvas size so 6-, 10-, and 14-bus grids all stay crisp
+    all_x = [b.x for b in grid.buses]
+    all_y = [b.y for b in grid.buses]
+    span_x = max(max(all_x) - min(all_x), 1.0)
+    span_y = max(max(all_y) - min(all_y), 1.0)
+    perp_offset = 0.032 * min(span_x, span_y)
+
+    # Draw transmission lines + directional electricity flow arrows
     mid_x, mid_y, mid_text, mid_hover, mid_color = [], [], [], [], []
+    lbl_x, lbl_y, lbl_text, lbl_border = [], [], [], []
+    annotations = []
 
     for e, line in enumerate(grid.lines):
         b_from = grid.bus_by_id(line.from_bus)
@@ -96,40 +107,95 @@ def create_grid_topology_figure(
             )
         )
 
-        # Midpoint label + hover marker
+        # Directional flow arrowhead along the line (points in actual MW flow direction)
+        if show_flow_arrows and line.online and abs(mw) > 0.5:
+            sx, sy = (b_from.x, b_from.y) if mw >= 0 else (b_to.x, b_to.y)
+            tx, ty = (b_to.x, b_to.y) if mw >= 0 else (b_from.x, b_from.y)
+            # Place arrowhead ~66% along the line to avoid overlapping bus symbols or midpoint pill
+            ax_head = sx + 0.66 * (tx - sx)
+            ay_head = sy + 0.66 * (ty - sy)
+            ax_tail = sx + 0.54 * (tx - sx)
+            ay_tail = sy + 0.54 * (ty - sy)
+            annotations.append(
+                dict(
+                    x=ax_head,
+                    y=ay_head,
+                    ax=ax_tail,
+                    ay=ay_tail,
+                    xref="x",
+                    yref="y",
+                    axref="x",
+                    ayref="y",
+                    showarrow=True,
+                    arrowhead=3,
+                    arrowsize=1.35 if status == "Overloaded" else 1.05,
+                    arrowwidth=max(1.8, width * 0.52),
+                    arrowcolor=color,
+                    opacity=0.95,
+                )
+            )
+
+        # Midpoint hover anchor (always interactive)
         mx = 0.5 * (b_from.x + b_to.x)
         my = 0.5 * (b_from.y + b_to.y)
         direction = f"{b_from.name} → {b_to.name}" if mw >= 0 else f"{b_to.name} → {b_from.name}"
         mid_x.append(mx)
         mid_y.append(my)
-        mid_text.append(f"{line.id}: {loading:.0f}%" if line.online else f"{line.id}: OFF")
         mid_color.append(color)
         mid_hover.append(
             f"<b>{line.id} ({line.name})</b><br>"
-            f"Flow: {abs(mw):.1f} MW ({direction})<br>"
+            f"Flow: <b>{abs(mw):.1f} MW</b> ({direction})<br>"
             f"Capacity: {line.capacity_mw:.1f} MW<br>"
             f"Loading: <b>{loading:.1f}%</b><br>"
             f"Loss: {flow.line_losses_mw[e]:.2f} MW<br>"
             f"Status: <b>{status}</b>"
         )
 
-    # Invisible midpoint markers carrying rich hover info and crisp percentage labels
+        # Offset label perpendicular to the line to minimize overlap on dense rings (14-Bus)
+        show_this_label = show_line_labels and (
+            (not only_alert_labels) or status in ("Warning", "Critical", "Overloaded", "Offline")
+        )
+        if show_this_label:
+            dx = b_to.x - b_from.x
+            dy = b_to.y - b_from.y
+            seg_len = max(float(np.hypot(dx, dy)), 1e-6)
+            sign = 1.0 if (e % 2 == 0) else -1.0
+            nx_vec = -dy / seg_len * perp_offset * sign
+            ny_vec = dx / seg_len * perp_offset * sign
+            lbl_x.append(mx + nx_vec)
+            lbl_y.append(my + ny_vec)
+            lbl_text.append(f"{line.id}: {loading:.0f}%" if line.online else f"{line.id}: OFF")
+            lbl_border.append(color)
+
+    # Invisible midpoint hover anchors
     fig.add_trace(
         go.Scatter(
             x=mid_x,
             y=mid_y,
-            mode="markers+text" if show_line_labels else "markers",
-            text=mid_text if show_line_labels else None,
-            textposition="middle center",
-            textfont=dict(size=9, color="#F8FAFC"),
-            marker=dict(size=10, color="#0B1120", opacity=0.82 if show_line_labels else 0.0, line=dict(color=mid_color, width=1.2)),
+            mode="markers",
+            marker=dict(size=14, color="rgba(0,0,0,0)"),
             hovertext=mid_hover,
             hoverinfo="text",
             showlegend=False,
         )
     )
 
-    # Draw buses
+    # Crisp offset text labels for lines
+    if lbl_x:
+        fig.add_trace(
+            go.Scatter(
+                x=lbl_x,
+                y=lbl_y,
+                mode="text",
+                text=lbl_text,
+                textposition="middle center",
+                textfont=dict(size=9 if grid.num_buses >= 14 else 10, color="#F8FAFC"),
+                hoverinfo="skip",
+                showlegend=False,
+            )
+        )
+
+    # Draw buses (grouped visually via explicit symbols and crisp labels)
     bx, by, bsize, bsymbol, bcolor, bborder, btext, bhover = [], [], [], [], [], [], [], []
     gens_by_bus: Dict[int, List] = {b.id: [] for b in grid.buses}
     for g in grid.generators:
@@ -151,7 +217,7 @@ def create_grid_topology_figure(
 
         if b.is_critical:
             bsymbol.append("star")
-            bsize.append(28)
+            bsize.append(29)
             default_col = "#F43F5E" if shed_mw > 0.5 else "#38BDF8"
             border_col = "#FFFFFF"
         elif b.bus_type in ("slack", "generator"):
@@ -161,7 +227,7 @@ def create_grid_topology_figure(
             border_col = "#F8FAFC"
         elif b.bus_type == "interconnect":
             bsymbol.append("square")
-            bsize.append(20)
+            bsize.append(21)
             default_col = "#A78BFA"
             border_col = "#E2E8F0"
         else:
@@ -178,15 +244,17 @@ def create_grid_topology_figure(
             bcolor.append(default_col)
             bborder.append(border_col)
 
-        short_tag = f"B{b.id}: {b.name.split()[0]}"
-        if b.is_critical:
-            short_tag = f"★ B{b.id}: {b.name}"
+        if grid.num_buses >= 14:
+            short_tag = f"★ B{b.id}: {b.name}" if b.is_critical else f"B{b.id}: {b.name.split()[0]}"
+        else:
+            short_tag = f"★ B{b.id}: {b.name}" if b.is_critical else f"B{b.id}: {b.name.split()[0]}"
         btext.append(short_tag)
 
         gen_str = ""
         if bus_gens:
             gen_details = ", ".join(
-                f"{g.id} ({'ON' if g.online else 'TRIPPED'})" for g in bus_gens
+                f"{g.id} ({'ON: ' + str(round(flow.generator_dispatch_mw.get(g.id, 0.0), 1)) + ' MW' if g.online else 'TRIPPED'})"
+                for g in bus_gens
             )
             gen_str = f"<br>Units: {gen_details}"
 
@@ -208,7 +276,7 @@ def create_grid_topology_figure(
             mode="markers+text",
             text=btext,
             textposition="top center",
-            textfont=dict(size=11, color="#F1F5F9"),
+            textfont=dict(size=10 if grid.num_buses >= 14 else 11, color="#F1F5F9"),
             marker=dict(
                 size=bsize,
                 symbol=bsymbol,
@@ -221,7 +289,7 @@ def create_grid_topology_figure(
         )
     )
 
-    # Compact status legend entries
+    # Clear legend for BOTH line thermal states AND bus node roles
     for label, col in [
         ("Normal (<70%)", STATUS_COLORS["Normal"]),
         ("Warning (70–90%)", STATUS_COLORS["Warning"]),
@@ -239,22 +307,44 @@ def create_grid_topology_figure(
             )
         )
 
+    for label, sym, col in [
+        ("Generator / Station", "diamond", "#00E5FF"),
+        ("Hospital / Airport", "star", "#38BDF8"),
+        ("Relay / Substation", "square", "#A78BFA"),
+        ("Load Zone", "circle", "#34D399"),
+    ]:
+        fig.add_trace(
+            go.Scatter(
+                x=[None],
+                y=[None],
+                mode="markers",
+                marker=dict(size=11, symbol=sym, color=col, line=dict(color="#FFFFFF", width=1.2)),
+                name=label,
+            )
+        )
+
+    pad_x = max(1.1, 0.10 * span_x)
+    pad_y_bot = max(0.95, 0.14 * span_y)
+    pad_y_top = max(1.15, 0.18 * span_y)
     fig.update_layout(
         title=dict(text=title, font=dict(size=15, color=TEXT_COLOR), x=0.01),
         height=height,
+        annotations=annotations,
         paper_bgcolor=BG_PAPER,
         plot_bgcolor="rgba(13, 21, 38, 0.72)",
-        xaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[-1.0, max(bx) + 1.2]),
-        yaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[min(by) - 0.9, max(by) + 1.1]),
-        margin=dict(l=14, r=14, t=46, b=16),
+        xaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[min(bx) - pad_x, max(bx) + pad_x]),
+        yaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[min(by) - pad_y_bot, max(by) + pad_y_top]),
+        margin=dict(l=14, r=14, t=46, b=46),
         legend=dict(
             orientation="h",
-            yanchor="bottom",
-            y=-0.04,
+            yanchor="top",
+            y=-0.02,
             xanchor="center",
             x=0.5,
-            font=dict(size=11, color=MUTED_TEXT),
-            bgcolor="rgba(11, 17, 32, 0.6)",
+            font=dict(size=10.5, color=MUTED_TEXT),
+            bgcolor="rgba(11, 17, 32, 0.72)",
+            bordercolor="rgba(148, 163, 184, 0.18)",
+            borderwidth=1,
         ),
         hoverlabel=dict(bgcolor="#0F172A", bordercolor="#00E5FF", font=dict(color=TEXT_COLOR)),
     )

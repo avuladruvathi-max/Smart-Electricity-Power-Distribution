@@ -107,20 +107,20 @@ def build_6bus_teaching_grid() -> GridNetwork:
 def build_14bus_metro_ring() -> GridNetwork:
     """14-Bus Metro Ring inspired by classic transmission benchmark topology."""
     buses = [
-        Bus(0, "Nuclear Core West", "slack", 30.0, 6.0, "Generation", 0.0, 3.5, False),
-        Bus(1, "West CCGT Plant", "generator", 35.0, 5.0, "Generation", 1.5, 6.0, False),
-        Bus(2, "River Hydro Dam", "generator", 25.0, 5.0, "Generation", 1.5, 1.0, False),
-        Bus(3, "West Ring Sub", "interconnect", 40.0, 5.5, "Corridor", 3.5, 3.5, False),
-        Bus(4, "North Park Solar", "generator", 20.0, 4.5, "Generation", 4.5, 6.6, False),
-        Bus(5, "South Gate Sub", "interconnect", 45.0, 5.0, "Corridor", 4.5, 0.6, False),
-        Bus(6, "Metro Hospital", "load", 95.0, 10.0, "Critical", 6.2, 4.7, True),
-        Bus(7, "Financial Core", "load", 130.0, 8.0, "Metro", 6.2, 2.3, False),
-        Bus(8, "Tech Campus", "load", 90.0, 6.5, "Commercial", 7.8, 6.2, False),
-        Bus(9, "Airport Hub", "load", 105.0, 9.5, "Critical", 8.6, 3.6, True),
-        Bus(10, "Port Logistics", "load", 110.0, 4.5, "Industrial", 8.3, 0.9, False),
-        Bus(11, "East Peaker Plant", "generator", 25.0, 5.0, "Generation", 10.6, 5.2, False),
-        Bus(12, "East Suburbs", "load", 85.0, 5.0, "Residential", 10.8, 2.8, False),
-        Bus(13, "Outer Industrial", "load", 120.0, 3.0, "Industrial", 10.5, 0.6, False),
+        Bus(0, "Nuclear Core West", "slack", 30.0, 6.0, "Generation", 0.0, 4.0, False),
+        Bus(1, "West CCGT Plant", "generator", 35.0, 5.0, "Generation", 2.0, 7.2, False),
+        Bus(2, "River Hydro Dam", "generator", 25.0, 5.0, "Generation", 2.0, 0.8, False),
+        Bus(3, "West Ring Sub", "interconnect", 40.0, 5.5, "Corridor", 4.6, 4.0, False),
+        Bus(4, "North Park Solar", "generator", 20.0, 4.5, "Generation", 6.2, 8.0, False),
+        Bus(5, "South Gate Sub", "interconnect", 45.0, 5.0, "Corridor", 6.2, 0.3, False),
+        Bus(6, "Metro Hospital", "load", 95.0, 10.0, "Critical", 8.6, 5.6, True),
+        Bus(7, "Financial Core", "load", 130.0, 8.0, "Metro", 8.6, 2.4, False),
+        Bus(8, "Tech Campus", "load", 90.0, 6.5, "Commercial", 11.2, 7.4, False),
+        Bus(9, "Airport Hub", "load", 105.0, 9.5, "Critical", 12.2, 4.2, True),
+        Bus(10, "Port Logistics", "load", 110.0, 4.5, "Industrial", 11.8, 0.7, False),
+        Bus(11, "East Peaker Plant", "generator", 25.0, 5.0, "Generation", 15.0, 6.2, False),
+        Bus(12, "East Suburbs", "load", 85.0, 5.0, "Residential", 15.2, 3.1, False),
+        Bus(13, "Outer Industrial", "load", 120.0, 3.0, "Industrial", 14.8, 0.4, False),
     ]
 
     generators = [

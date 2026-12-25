@@ -162,3 +162,97 @@ def test_cascade_simulator_and_risk_and_mc():
     mc_df, summary = run_monte_carlo_risk_simulation(grid, num_trials=50, seed=7)
     assert len(mc_df) == 50
     assert 0.0 <= summary["blackout_probability_pct"] <= 100.0
+    assert "islanding_probability_pct" in summary
+    assert "Islands" in mc_df.columns
+    assert "Unserved Shed (MW)" in mc_df.columns
+
+
+def test_actual_balanced_generator_dispatch_matches_served_load():
+    # At peak surge (1.25x) and with one generator offline, actual balanced dispatch must equal served MW
+    grid = get_grid_presets()["10-Bus Regional Grid"].copy_with_state(
+        demand_multiplier=1.25,
+        tripped_generators={"G4"},
+    )
+    flow = solve_dc_power_flow(grid)
+    assert flow.generator_dispatch_mw["G4"] == 0.0
+    assert abs(sum(flow.generator_dispatch_mw.values()) - flow.total_served_mw) < 1e-6
+
+
+def test_opf_cost_uses_consistent_balanced_dispatch():
+    grid = get_grid_presets()["10-Bus Regional Grid"].copy_with_state(demand_multiplier=1.22)
+    opt = optimize_power_distribution(grid, max_loading_limit_pct=100.0)
+    expected_before_cost = sum(
+        opt.before_flow.generator_dispatch_mw.get(g.id, 0.0) * g.cost_per_mwh
+        for g in grid.generators
+        if g.online
+    )
+    expected_after_cost = sum(
+        opt.after_flow.generator_dispatch_mw.get(g.id, 0.0) * g.cost_per_mwh
+        for g in grid.generators
+        if g.online
+    )
+    assert abs(opt.before_cost_per_hr - round(expected_before_cost, 2)) < 0.02
+    assert abs(opt.after_cost_per_hr - round(expected_after_cost, 2)) < 0.02
+    assert abs(opt.cost_delta_per_hr - round(expected_after_cost - expected_before_cost, 2)) < 0.02
+
+
+def test_bus_shed_override_propagates_exactly():
+    grid = get_grid_presets()["10-Bus Regional Grid"]
+    shed_override = {7: 45.0}
+    flow = solve_dc_power_flow(grid, bus_shed_override=shed_override)
+    bus_idx = grid.bus_index_map()
+    assert abs(flow.shed_demand_mw[bus_idx[7]] - 45.0) < 1e-6
+    assert abs(flow.total_shed_mw - 45.0) < 1e-6
+    assert abs((flow.total_served_mw + flow.total_shed_mw) - flow.total_demand_mw) < 1e-6
+    assert abs(sum(flow.generator_dispatch_mw.values()) - flow.total_served_mw) < 1e-6
+
+
+def test_alternate_solvers_lu_and_pinv_match_cholesky():
+    grid = get_grid_presets()["10-Bus Regional Grid"]
+    f_chol = solve_dc_power_flow(grid, preferred_solver="cholesky")
+    f_lu = solve_dc_power_flow(grid, preferred_solver="lu")
+    f_pinv = solve_dc_power_flow(grid, preferred_solver="pinv")
+
+    assert f_chol.solver_method == "Cholesky"
+    assert f_lu.solver_method == "LU"
+    assert f_pinv.solver_method == "Pseudoinverse"
+    np.testing.assert_allclose(f_chol.theta_rad, f_lu.theta_rad, atol=1e-9)
+    np.testing.assert_allclose(f_chol.theta_rad, f_pinv.theta_rad, atol=1e-9)
+    np.testing.assert_allclose(f_chol.line_flows_mw, f_lu.line_flows_mw, atol=1e-7)
+
+
+def test_monte_carlo_multi_line_failure_and_islanding():
+    # High outage probability forces simultaneous multi-line outages and islanding events
+    grid = get_grid_presets()["6-Bus Compact Grid"]
+    mc_df, summary = run_monte_carlo_risk_simulation(
+        grid,
+        num_trials=80,
+        load_volatility_pct=10.0,
+        line_outage_prob=0.35,
+        seed=123,
+    )
+    assert (mc_df["Random Outages"] >= 2).any()
+    assert (mc_df["Islands"] >= 2).any()
+    assert summary["islanding_probability_pct"] > 0.0
+    # Any islanding event must be flagged as a severe/blackout event
+    islanded_rows = mc_df[mc_df["Islands"] >= 2]
+    assert islanded_rows["Severe / Blackout Event"].all()
+
+
+def test_24h_forecast_consistent_with_single_hour():
+    from src.grid_data import build_hourly_bus_demands
+
+    base = get_grid_presets()["10-Bus Regional Grid"]
+    df_24h = compute_24h_forecast(base, extra_multiplier=1.1)
+    hr_demands = build_hourly_bus_demands(base, hour=14, extra_multiplier=1.1)
+    hr_flow = solve_dc_power_flow(base.copy_with_state(bus_demand_override=hr_demands))
+    row_14 = df_24h[df_24h["Hour"] == 14].iloc[0]
+    assert abs(row_14["Total Demand (MW)"] - round(hr_flow.total_demand_mw, 1)) < 0.2
+
+
+def test_14bus_opf_and_critical_protection():
+    grid = get_grid_presets()["14-Bus Metro Ring"].copy_with_state(demand_multiplier=1.2)
+    opt = optimize_power_distribution(grid, max_loading_limit_pct=100.0)
+    assert opt.success is True
+    assert opt.after_overloads == 0
+    assert opt.critical_buses_protected == opt.total_critical_buses
